@@ -45,6 +45,8 @@ mutable struct World
     colmax::Dict{NTuple{2,Int},Float64}      # (x,y) → max income in column
     colheight::Dict{NTuple{2,Int},Int}       # (x,y) → highest occupied floor
     hub_ids::Set{Int}                        # agent indices of hub agents (empty if none)
+    col_offsets::Vector{NTuple{2,Int}}       # (dx,dy) sorted by distance — fast spatial search
+    col_agents::Dict{NTuple{2,Int},Set{Int}} # (x,y) → agents in that column (O(1) colmax recompute)
     tick::Int
     # metrics
     moves_this_sweep::Int
@@ -52,46 +54,79 @@ mutable struct World
     homeless::Int
 end
 
+# ── Fenwick tree for O(log n) weighted sampling ───────────────────────────────
+
+# Supports the BA generator for large n; weights ∝ degree^pa_gamma.
+
+function _fen_update!(tree::Vector{Float64}, i::Int, delta::Float64)
+    n = length(tree)
+    while i <= n
+        tree[i] += delta
+        i += i & (-i)
+    end
+end
+
+function _fen_sample(tree::Vector{Float64}, rng::AbstractRNG)
+    # prefix sum for total (tree[end] is only the total when n is a power of 2)
+    n = length(tree)
+    total = 0.0
+    i = n
+    while i > 0; total += tree[i]; i -= i & (-i); end
+    target = rand(rng) * total
+    idx = 0; bit = 1
+    while bit <= n; bit <<= 1; end; bit >>= 1
+    while bit > 0
+        ni = idx + bit
+        if ni <= n && tree[ni] < target
+            target -= tree[ni]
+            idx = ni
+        end
+        bit >>= 1
+    end
+    idx + 1
+end
+
 # ── network generators ────────────────────────────────────────────────────────
 
 function barabasi_albert_holme_kim(n::Int, m::Int, p_tri::Float64,
                                     rng::AbstractRNG, pa_gamma::Float64=1.0)
-    # Holme–Kim: BA with triangle closing step for tunable clustering.
-    # pa_gamma controls the PA exponent: weight ∝ k^pa_gamma.
-    #   0 → uniform (ER-like), 1 → standard BA, >1 → superlinear (star condensation).
-    g = SimpleGraph(n)
-    # seed with small complete graph
+    # Holme–Kim with Fenwick-tree weighted sampling: O(n·m·log n) vs O(n²·m).
+    # pa_gamma: 0=uniform, 1=standard BA, >1=superlinear (star condensation).
+    g       = SimpleGraph(n)
+    degs    = zeros(Int, n)
+    fen     = zeros(Float64, n)   # Fenwick tree over node weights
+
+    w0(d) = d == 0 ? 0.0 : Float64(d)^pa_gamma   # weight for degree d
+
+    function add_edge_update!(u::Int, v::Int)
+        add_edge!(g, u, v)
+        _fen_update!(fen, u, w0(degs[u]+1) - w0(degs[u])); degs[u] += 1
+        _fen_update!(fen, v, w0(degs[v]+1) - w0(degs[v])); degs[v] += 1
+    end
+
     seed_n = min(m + 1, n)
     for i in 1:seed_n, j in i+1:seed_n
-        add_edge!(g, i, j)
+        add_edge_update!(i, j)
     end
+
     for v in seed_n+1:n
-        # preferential attachment: pick m targets weighted by degree^pa_gamma
-        degs = degree(g)
-        weights = [Float64(degs[u])^pa_gamma for u in 1:v-1]
-        total = sum(weights)
+        want    = min(m, v - 1)
         targets = Int[]
-        while length(targets) < m
-            r = rand(rng) * total
-            cum = 0.0
-            for u in 1:v-1
-                cum += weights[u]
-                if cum >= r && u ∉ targets
-                    push!(targets, u)
-                    break
-                end
-            end
+        tries   = 0
+        while length(targets) < want && tries < 10 * want
+            u = _fen_sample(fen, rng)
+            tries += 1
+            u != v && u ∉ targets && push!(targets, u)
         end
         for t in targets
-            add_edge!(g, v, t)
+            add_edge_update!(v, t)
         end
         # triangle closing
-        if rand(rng) < p_tri && length(targets) >= 1
-            t1 = targets[1]
-            nbrs = neighbors(g, t1)
-            candidates = [u for u in nbrs if u != v && u ∉ targets]
-            if !isempty(candidates)
-                add_edge!(g, v, rand(rng, candidates))
+        if rand(rng) < p_tri && !isempty(targets)
+            nbrs = neighbors(g, targets[1])
+            cands = [u for u in nbrs if u != v && u ∉ targets]
+            if !isempty(cands)
+                add_edge_update!(v, rand(rng, cands))
             end
         end
     end
@@ -291,14 +326,23 @@ function build_world(p::Params)
     colmax    = Dict{NTuple{2,Int},Float64}()
     colheight = Dict{NTuple{2,Int},Int}()
 
+    col_agents = Dict{NTuple{2,Int}, Set{Int}}()
     for (i, (x,y)) in enumerate(chosen)
         pos[i] = (x, y, 0)
         cell[(x,y,0)] = i
         colmax[(x,y)]    = max(get(colmax, (x,y), -Inf), income[i])
         colheight[(x,y)] = max(get(colheight, (x,y), -1), 0)
+        push!(get!(col_agents, (x,y), Set{Int}()), i)
     end
 
-    World(p, g, anchor, income, pos, cell, colmax, colheight, hub_ids, 0, 0, 0, 0)
+    # precompute (dx,dy) offsets sorted by Euclidean distance for fast spatial search
+    col_offsets = sort(
+        [(dx, dy) for dx in -(Gx-1):(Gx-1) for dy in -(Gy-1):(Gy-1)],
+        by = t -> t[1]^2 + t[2]^2
+    )
+
+    World(p, g, anchor, income, pos, cell, colmax, colheight, hub_ids, col_offsets,
+          col_agents, 0, 0, 0, 0)
 end
 
 # ── tick ──────────────────────────────────────────────────────────────────────
@@ -351,15 +395,25 @@ function tick!(w::World)
         to_cell   = best_cell
 
         if best_type == :build
+            fx, fy, _ = from_cell
+            tx, ty, _ = to_cell
+            fcol = (fx, fy); tcol = (tx, ty)
+
             # vacate old cell → it vanishes
             delete!(w.cell, from_cell)
             push!(vanished, from_cell)
+            # update col_agents index
+            if haskey(w.col_agents, fcol)
+                delete!(w.col_agents[fcol], i)
+                isempty(w.col_agents[fcol]) && delete!(w.col_agents, fcol)
+            end
             update_colmax_remove!(w, from_cell)
             update_colheight_remove!(w, from_cell)
 
             # occupy new cell
             w.cell[to_cell] = i
             w.pos[i] = to_cell
+            push!(get!(w.col_agents, tcol, Set{Int}()), i)
             update_colmax_add!(w, to_cell, inc_i)
             update_colheight_add!(w, to_cell)
             push!(moved, (i, from_cell, to_cell))
@@ -372,9 +426,16 @@ function tick!(w::World)
             w.cell[from_cell] = j
             w.pos[i] = to_cell
             w.pos[j] = from_cell
-            # colmax: both cells stay occupied, update per column
+            # update col_agents if cross-column swap
             cx_to, cy_to, _ = to_cell
             cx_fr, cy_fr, _ = from_cell
+            if (cx_to, cy_to) != (cx_fr, cy_fr)
+                tcol = (cx_to, cy_to); fcol = (cx_fr, cy_fr)
+                # i leaves fcol, arrives tcol; j leaves tcol, arrives fcol
+                delete!(w.col_agents[fcol], i); push!(get!(w.col_agents, tcol, Set{Int}()), i)
+                delete!(w.col_agents[tcol], j); push!(get!(w.col_agents, fcol, Set{Int}()), j)
+            end
+            # colmax: both cells stay occupied, update per column
             update_colmax_swap!(w, (cx_to, cy_to))
             if (cx_to, cy_to) != (cx_fr, cy_fr)
                 update_colmax_swap!(w, (cx_fr, cy_fr))
@@ -407,29 +468,33 @@ function find_best_cell(w::World, i::Int, ax::Int, ay::Int,
 
     cur_pos   = w.pos[i]
 
-    # enumerate columns sorted by distance
-    # for efficiency, scan all columns (grid small enough)
-    for x in 1:Gx, y in 1:Gy
-        if torus
+    if torus
+        # torus: wrap distance, no early exit possible — full scan
+        for x in 1:Gx, y in 1:Gy
             dx = abs(x - ax); dx = min(dx, Gx - dx)
             dy = abs(y - ay); dy = min(dy, Gy - dy)
+            col_d  = dx == 0 && dy == 0 ? 0.0 : sqrt(Float64(dx^2 + dy^2))
+            col_d > best_d + 1e-9 && continue
+            result = best_in_column(w, i, (x, y), col_d, inc_i, r, cur_pos)
+            result === nothing && continue
+            (d, cell, typ) = result
+            if d < best_d - 1e-9 || (d < best_d + 1e-9 && typ == :build && best_type == :displace)
+                best_d, best_cell, best_type = d, cell, typ
+            end
+        end
+    else
+        # non-torus: iterate offsets pre-sorted by distance; break when distance exceeds best
+        for (dx, dy) in w.col_offsets
             col_d = dx == 0 && dy == 0 ? 0.0 : sqrt(Float64(dx^2 + dy^2))
-        else
-            col_d = (x == ax && y == ay) ? 0.0 : sqrt(Float64((x-ax)^2 + (y-ay)^2))
-        end
-        col   = (x, y)
-
-        if col_d > best_d + 1e-9
-            continue  # can't improve; skip (only if we scan in order — we don't here, so just filter)
-        end
-
-        # determine what we can do in this column
-        result = best_in_column(w, i, col, col_d, inc_i, r, cur_pos)
-        if result === nothing; continue; end
-        (d, cell, typ) = result
-
-        if d < best_d - 1e-9 || (d < best_d + 1e-9 && typ == :build && best_type == :displace)
-            best_d, best_cell, best_type = d, cell, typ
+            col_d > best_d + 1e-9 && break   # sorted order: all remaining are farther
+            x = ax + dx; y = ay + dy
+            (x < 1 || x > Gx || y < 1 || y > Gy) && continue
+            result = best_in_column(w, i, (x, y), col_d, inc_i, r, cur_pos)
+            result === nothing && continue
+            (d, cell, typ) = result
+            if d < best_d - 1e-9 || (d < best_d + 1e-9 && typ == :build && best_type == :displace)
+                best_d, best_cell, best_type = d, cell, typ
+            end
         end
     end
 
@@ -493,35 +558,22 @@ end
 function update_colmax_remove!(w::World, cell::NTuple{3,Int})
     x, y, _ = cell
     col = (x, y)
-    # recompute from scratch for this column
-    max_inc = -Inf
-    h = -1
-    for (c, agent) in w.cell
-        cx, cy, k = c
-        if cx == x && cy == y
-            max_inc = max(max_inc, w.income[agent])
-            h = max(h, k)
-        end
-    end
-    if max_inc == -Inf
+    ags = get(w.col_agents, col, nothing)
+    if isnothing(ags) || isempty(ags)
         delete!(w.colmax, col)
     else
-        w.colmax[col] = max_inc
+        w.colmax[col] = maximum(w.income[a] for a in ags)
     end
 end
 
 function update_colheight_remove!(w::World, cell::NTuple{3,Int})
     x, y, _ = cell
     col = (x, y)
-    h = -1
-    for (c, _) in w.cell
-        cx, cy, k = c
-        cx == x && cy == y && (h = max(h, k))
-    end
-    if h < 0
+    ags = get(w.col_agents, col, nothing)
+    if isnothing(ags) || isempty(ags)
         delete!(w.colheight, col)
     else
-        w.colheight[col] = h
+        w.colheight[col] = maximum(w.pos[a][3] for a in ags)
     end
 end
 
@@ -538,16 +590,11 @@ function update_colheight_add!(w::World, cell::NTuple{3,Int})
 end
 
 function update_colmax_swap!(w::World, col::NTuple{2,Int})
-    x, y = col
-    max_inc = -Inf
-    for (c, agent) in w.cell
-        cx, cy, _ = c
-        cx == x && cy == y && (max_inc = max(max_inc, w.income[agent]))
-    end
-    if max_inc == -Inf
+    ags = get(w.col_agents, col, nothing)
+    if isnothing(ags) || isempty(ags)
         delete!(w.colmax, col)
     else
-        w.colmax[col] = max_inc
+        w.colmax[col] = maximum(w.income[a] for a in ags)
     end
 end
 
