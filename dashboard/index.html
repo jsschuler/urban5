@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Urban5 — Relational Cold-Start Model</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #111; color: #ddd; font: 13px/1.4 monospace; display: flex; flex-direction: column; height: 100vh; }
+header { padding: 8px 12px; background: #1a1a1a; border-bottom: 1px solid #333; display: flex; align-items: center; gap: 16px; }
+header h1 { font-size: 14px; color: #aaa; font-weight: normal; }
+#status { font-size: 12px; color: #555; margin-left: auto; }
+
+#main { display: flex; flex: 1; overflow: hidden; }
+
+/* ── left: heatmap ── */
+#left { flex: 0 0 auto; display: flex; flex-direction: column; padding: 8px; gap: 6px; }
+#heatmap-wrap { position: relative; }
+canvas#heatmap { border: 1px solid #333; image-rendering: pixelated; cursor: crosshair; }
+#heatmap-legend { font-size: 11px; color: #666; text-align: center; }
+#heatmap-mode { display: flex; gap: 8px; font-size: 11px; }
+#heatmap-mode label { cursor: pointer; color: #888; }
+#heatmap-mode input:checked + span { color: #ccc; }
+
+/* ── right: charts + controls ── */
+#right { flex: 1; display: flex; flex-direction: column; overflow-y: auto; padding: 8px; gap: 8px; }
+
+.panel { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 4px; padding: 8px; }
+.panel h2 { font-size: 11px; color: #666; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
+
+canvas.chart { width: 100%; height: 120px; }
+canvas#chart-bidr { width: 100%; height: 150px; }
+#centers-info { font-size: 11px; color: #777; margin-top: 3px; }
+
+/* ── controls ── */
+#controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.ctl-row { display: flex; flex-direction: column; gap: 2px; }
+.ctl-row label { font-size: 11px; color: #666; }
+.ctl-row input[type=range] { width: 100%; }
+.ctl-row select, .ctl-row input[type=number] { background: #222; border: 1px solid #333; color: #ccc; padding: 2px 4px; font: inherit; width: 100%; }
+.ctl-row .val { font-size: 11px; color: #aaa; }
+
+#btn-row { display: flex; gap: 6px; padding: 4px 0; }
+button { background: #252525; border: 1px solid #333; color: #aaa; padding: 4px 10px; cursor: pointer; font: inherit; border-radius: 3px; }
+button:hover { background: #333; color: #fff; }
+button.active { background: #1a3a1a; border-color: #4a4; color: #8f8; }
+
+/* ── stat pills ── */
+#stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.stat { background: #222; border: 1px solid #2a2a2a; border-radius: 3px; padding: 3px 8px; font-size: 12px; }
+.stat span { color: #8af; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Urban5 · Relational Cold-Start Urban Model</h1>
+  <div id="status">connecting…</div>
+</header>
+<div id="main">
+  <div id="left">
+    <div class="panel">
+      <h2>Spatial view</h2>
+      <div id="heatmap-mode">
+        <label><input type="radio" name="hmode" value="height" checked> <span>Height</span></label>
+        <label><input type="radio" name="hmode" value="income"> <span>Income</span></label>
+        <label><input type="radio" name="hmode" value="density"> <span>Density</span></label>
+      </div>
+      <div id="heatmap-wrap">
+        <canvas id="heatmap"></canvas>
+      </div>
+      <div id="heatmap-legend">hover for cell info</div>
+      <div id="centers-info"></div>
+    </div>
+    <div class="panel">
+      <div id="btn-row">
+        <button id="btn-start">▶ Start</button>
+        <button id="btn-pause">⏸ Pause</button>
+        <button id="btn-step">↪ Step</button>
+        <button id="btn-reset">↺ Reset</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="panel">
+      <h2>Metrics</h2>
+      <div id="stats">
+        <div class="stat">Tick <span id="m-tick">—</span></div>
+        <div class="stat">Moves/sweep <span id="m-moves">—</span></div>
+        <div class="stat">Inversions <span id="m-inv">—</span></div>
+        <div class="stat">Max floor <span id="m-maxfl">—</span></div>
+        <div class="stat">Inc–height ρ <span id="m-corr">—</span></div>
+        <div class="stat">Homeless <span id="m-homeless">—</span></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Moves per sweep</h2>
+      <canvas class="chart" id="chart-moves"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Income–height correlation</h2>
+      <canvas class="chart" id="chart-corr"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Inversions</h2>
+      <canvas class="chart" id="chart-inv"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2 id="bidr-title">Bid-rent profile</h2>
+      <canvas id="chart-bidr"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Parameters</h2>
+      <div id="controls">
+        <div class="ctl-row">
+          <label>Centrality</label>
+          <select id="p-centrality">
+            <option value="degree">degree</option>
+            <option value="betweenness">betweenness</option>
+          </select>
+        </div>
+        <div class="ctl-row">
+          <label>ρ (copula) <span class="val" id="v-rho">0.00</span></label>
+          <input type="range" id="p-rho" min="0" max="1" step="0.05" value="0">
+        </div>
+        <div class="ctl-row">
+          <label>r (height cost) <span class="val" id="v-r">0.10</span></label>
+          <input type="range" id="p-r" min="0.01" max="1" step="0.01" value="0.1">
+        </div>
+        <div class="ctl-row">
+          <label>α (Pareto tail) <span class="val" id="v-alpha">1.50</span></label>
+          <input type="range" id="p-alpha" min="0.5" max="4" step="0.1" value="1.5">
+        </div>
+        <div class="ctl-row">
+          <label>γ (PA exponent) <span class="val" id="v-pa-gamma">1.00</span></label>
+          <input type="range" id="p-pa-gamma" min="0" max="3" step="0.05" value="1">
+        </div>
+        <div class="ctl-row">
+          <label>p_tri (triangle closing) <span class="val" id="v-p-tri">0.50</span></label>
+          <input type="range" id="p-p-tri" min="0" max="1" step="0.05" value="0.5">
+        </div>
+        <div class="ctl-row">
+          <label>R (cap ratio) <span class="val" id="v-R">50</span></label>
+          <input type="range" id="p-R" min="2" max="200" step="1" value="50">
+        </div>
+        <div class="ctl-row">
+          <label>N agents <span class="val" id="v-n">200</span></label>
+          <input type="range" id="p-n" min="10" max="800" step="10" value="200">
+        </div>
+        <div class="ctl-row">
+          <label>Seed</label>
+          <input type="number" id="p-seed" value="42" min="0">
+        </div>
+        <div class="ctl-row">
+          <label>Hub agents <span style="color:#555">(each connected to all)</span></label>
+          <input type="number" id="p-n-hubs" min="0" max="20" value="0" step="1">
+        </div>
+        <div class="ctl-row" style="grid-column:1/-1;">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="p-hub-anchor">
+            <span>Pin hubs to grid center <span style="color:#555">(shared fixed anchor)</span></span>
+          </label>
+        </div>
+        <div class="ctl-row" style="grid-column:1/-1;">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="p-torus">
+            <span>Torus <span style="color:#555">(wrap grid edges)</span></span>
+          </label>
+        </div>
+      </div>
+      <div style="margin-top:6px;">
+        <button id="btn-apply">Apply & Reset</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ── state ─────────────────────────────────────────────────────────────────────
+let ws = null;
+let grid = [32, 32];
+let agents = [];          // array of {id,x,y,floor,income,is_hub}
+let agentMap = new Map(); // id -> agent
+let hubIds = new Set();   // 0-based ids of hub agents
+let hubAnchorActive = false; // whether hub_anchor is enabled (from snapshot)
+
+// per-column aggregates (rebuilt from agents)
+let colHeight = {};  // "x,y" -> max floor
+let colIncome = {};  // "x,y" -> max income
+let colDensity = {}; // "x,y" -> count
+
+// time series
+const MAX_HIST = 400;
+const hist = { moves: [], corr: [], inv: [] };
+
+// heatmap display mode
+let hmode = 'height';
+document.querySelectorAll('input[name=hmode]').forEach(r => r.addEventListener('change', e => { hmode = e.target.value; drawHeatmap(); }));
+
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+const WS_URL = 'ws://localhost:8765';
+
+function connect() {
+  setStatus('connecting…');
+  ws = new WebSocket(WS_URL);
+  ws.onopen  = () => setStatus('connected');
+  ws.onclose = () => { setStatus('disconnected'); setTimeout(connect, 2000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = e => handleMsg(JSON.parse(e.data));
+}
+
+function send(obj) { ws && ws.readyState === 1 && ws.send(JSON.stringify(obj)); }
+function setStatus(s) { document.getElementById('status').textContent = s; }
+
+// ── message handling ──────────────────────────────────────────────────────────
+function handleMsg(msg) {
+  if (msg.type === 'snapshot') applySnapshot(msg);
+  else if (msg.type === 'delta')   applyDelta(msg);
+  else if (msg.type === 'metrics') applyMetrics(msg);
+}
+
+function applySnapshot(msg) {
+  grid = msg.grid;
+  agents = msg.agents;
+  hubIds = new Set(msg.hub_ids ?? []);
+  agentMap.clear();
+  agents.forEach(a => agentMap.set(a.id, a));
+  rebuildColAggs();
+  resizeHeatmap();
+  drawHeatmap();
+}
+
+function applyDelta(msg) {
+  // moves: update agent positions
+  (msg.moved || []).forEach(m => {
+    const a = agentMap.get(m.id);
+    if (!a) return;
+    a.x = m.to[0]; a.y = m.to[1]; a.floor = m.to[2];
+  });
+  // swaps
+  (msg.swaps || []).forEach(s => {
+    const a = agentMap.get(s.a), b = agentMap.get(s.b);
+    if (!a || !b) return;
+    [a.x, b.x] = [s.cellA[0], s.cellB[0]];
+    [a.y, b.y] = [s.cellA[1], s.cellB[1]];
+    [a.floor, b.floor] = [s.cellA[2], s.cellB[2]];
+  });
+  rebuildColAggs();
+  drawHeatmap();
+}
+
+function applyMetrics(msg) {
+  document.getElementById('m-tick').textContent = msg.tick;
+  document.getElementById('m-moves').textContent = msg.moves_this_sweep;
+  document.getElementById('m-inv').textContent = msg.inversions;
+  document.getElementById('m-maxfl').textContent = msg.max_floor;
+  document.getElementById('m-corr').textContent = msg.income_height_corr.toFixed(3);
+  document.getElementById('m-homeless').textContent = msg.homeless;
+
+  push_hist('moves', msg.moves_this_sweep);
+  push_hist('corr',  msg.income_height_corr);
+  push_hist('inv',   msg.inversions);
+  drawChart('chart-moves', hist.moves, '#4af', 'Moves');
+  drawChart('chart-corr',  hist.corr,  '#fa4', 'Corr', -1, 1);
+  drawChart('chart-inv',   hist.inv,   '#f64', 'Inversions');
+}
+
+function push_hist(key, val) {
+  hist[key].push(val);
+  if (hist[key].length > MAX_HIST) hist[key].shift();
+}
+
+// ── column aggregates ─────────────────────────────────────────────────────────
+function rebuildColAggs() {
+  colHeight = {}; colIncome = {}; colDensity = {};
+  agentMap.forEach(a => {
+    const k = `${a.x},${a.y}`;
+    colHeight[k]  = Math.max(colHeight[k]  ?? -1, a.floor);
+    colIncome[k]  = Math.max(colIncome[k]  ?? 0,  a.income);
+    colDensity[k] = (colDensity[k] ?? 0) + 1;
+  });
+}
+
+// ── center detection ──────────────────────────────────────────────────────────
+function findPeaks() {
+  // local maxima in colHeight: a column is a peak if its height >= all 8 neighbors
+  const peaks = [];
+  for (const k of Object.keys(colHeight)) {
+    const [x, y] = k.split(',').map(Number);
+    const h = colHeight[k];
+    let isMax = true;
+    for (let dx = -1; dx <= 1 && isMax; dx++) {
+      for (let dy = -1; dy <= 1 && isMax; dy++) {
+        if (dx === 0 && dy === 0) continue;
+        const nb = `${x+dx},${y+dy}`;
+        if ((colHeight[nb] ?? -1) > h) isMax = false;
+      }
+    }
+    if (isMax) peaks.push({x, y, h});
+  }
+  // sort descending by height, keep top 3
+  peaks.sort((a, b) => b.h - a.h);
+  return peaks.slice(0, 3);
+}
+
+// ── heatmap ───────────────────────────────────────────────────────────────────
+const CELL = 14;
+const cvs = document.getElementById('heatmap');
+const ctx = cvs.getContext('2d');
+
+function resizeHeatmap() {
+  cvs.width  = grid[0] * CELL;
+  cvs.height = grid[1] * CELL;
+  cvs.style.width  = cvs.width  + 'px';
+  cvs.style.height = cvs.height + 'px';
+}
+
+function drawHeatmap() {
+  const [Gx, Gy] = grid;
+  ctx.clearRect(0, 0, cvs.width, cvs.height);
+  ctx.fillStyle = '#1a1a1a';
+  ctx.fillRect(0, 0, cvs.width, cvs.height);
+
+  // find max for normalization
+  let maxH = 1, maxI = 1, maxD = 1;
+  Object.values(colHeight).forEach(v => maxH = Math.max(maxH, v + 1));
+  Object.values(colIncome).forEach(v => maxI = Math.max(maxI, v));
+  Object.values(colDensity).forEach(v => maxD = Math.max(maxD, v));
+
+  for (let x = 1; x <= Gx; x++) {
+    for (let y = 1; y <= Gy; y++) {
+      const k = `${x},${y}`;
+      let t = 0;
+      if (hmode === 'height')   t = colHeight[k]  !== undefined ? (colHeight[k] + 1) / maxH : 0;
+      if (hmode === 'income')   t = colIncome[k]  !== undefined ? colIncome[k]  / maxI      : 0;
+      if (hmode === 'density')  t = colDensity[k] !== undefined ? colDensity[k] / maxD      : 0;
+      if (t === 0) continue;
+      ctx.fillStyle = viridis(t);
+      ctx.fillRect((x-1)*CELL, (Gy-y)*CELL, CELL, CELL);
+    }
+  }
+
+  // mark hub agents
+  for (const hid of hubIds) {
+    const hub = agentMap.get(hid);
+    if (hub) {
+      const hpx = (hub.x - 0.5) * CELL, hpy = (Gy - hub.y + 0.5) * CELL;
+      ctx.save();
+      ctx.translate(hpx, hpy);
+      ctx.rotate(Math.PI / 4);
+      ctx.strokeStyle = '#ff0';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-4, -4, 8, 8);
+      ctx.restore();
+    }
+  }
+
+  // mark shared hub anchor point (grid center) when active
+  if (document.getElementById('p-hub-anchor').checked && hubIds.size > 0) {
+    const [Gx2] = grid;
+    const cx = Math.floor(Gx2 / 2), cy = Math.floor(grid[1] / 2);
+    const apx = (cx - 0.5) * CELL, apy = (grid[1] - cy + 0.5) * CELL;
+    ctx.save();
+    ctx.strokeStyle = '#f80';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(apx, apy, 6, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(apx - 8, apy); ctx.lineTo(apx + 8, apy);
+    ctx.moveTo(apx, apy - 8); ctx.lineTo(apx, apy + 8);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // overlay peak markers
+  const peaks = findPeaks();
+  const colors = ['#fff', '#ffd', '#bbb'];
+  peaks.forEach(({x, y, h}, i) => {
+    const px = (x - 0.5) * CELL;
+    const py = (Gy - y + 0.5) * CELL;
+    ctx.beginPath();
+    ctx.arc(px, py, 4, 0, 2 * Math.PI);
+    ctx.strokeStyle = colors[i] || '#999';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+
+  // update centers info line
+  const info = peaks.length
+    ? peaks.map(p => `(${p.x},${p.y}) h=${p.h}`).join('  ·  ')
+    : '—';
+  document.getElementById('centers-info').textContent =
+    `Centers: ${info}`;
+
+  drawBidRent(peaks);
+}
+
+// minimal viridis approximation
+function viridis(t) {
+  const r = Math.round(Math.min(255, Math.max(0, 72 + 178*t - 120*t*t)));
+  const g = Math.round(Math.min(255, Math.max(0, 10 + 250*t*t*(1-t)*4)));
+  const b = Math.round(Math.min(255, Math.max(0, 165 - 165*t)));
+  return `rgb(${r},${g},${b})`;
+}
+
+// ── bid-rent profile ──────────────────────────────────────────────────────────
+function drawBidRent(peaks) {
+  const c = document.getElementById('chart-bidr');
+  const w = c.clientWidth || 400, h = c.clientHeight || 150;
+  c.width = w; c.height = h;
+  const cx = c.getContext('2d');
+  cx.clearRect(0, 0, w, h);
+  cx.fillStyle = '#111';
+  cx.fillRect(0, 0, w, h);
+
+  if (peaks.length === 0 || Object.keys(colHeight).length === 0) return;
+
+  // for each occupied column, compute distance to nearest peak
+  const pts = [];
+  for (const k of Object.keys(colHeight)) {
+    const [x, y] = k.split(',').map(Number);
+    const fh = colHeight[k] + 1; // height = floors + 1
+    let minD = Infinity;
+    for (const p of peaks) {
+      const d = Math.sqrt((x - p.x) ** 2 + (y - p.y) ** 2);
+      if (d < minD) minD = d;
+    }
+    pts.push({d: minD, h: fh});
+  }
+
+  const maxD = Math.max(...pts.map(p => p.d), 1);
+  const maxH = Math.max(...pts.map(p => p.h), 1);
+  const PAD = { l: 28, r: 8, t: 6, b: 18 };
+  const pw = w - PAD.l - PAD.r;
+  const ph = h - PAD.t - PAD.b;
+
+  const toX = d => PAD.l + (d / maxD) * pw;
+  const toY = fh => PAD.t + ph - (fh / maxH) * ph;
+
+  // scatter dots
+  cx.fillStyle = 'rgba(100,160,255,0.35)';
+  for (const {d, h: fh} of pts) {
+    cx.beginPath();
+    cx.arc(toX(d), toY(fh), 2.5, 0, 2 * Math.PI);
+    cx.fill();
+  }
+
+  // bin by distance (width=1), mean height per bin
+  const bins = {};
+  for (const {d, h: fh} of pts) {
+    const b = Math.floor(d);
+    if (!bins[b]) bins[b] = [];
+    bins[b].push(fh);
+  }
+  const binKeys = Object.keys(bins).map(Number).sort((a, b) => a - b);
+  const means = binKeys.map(b => ({ d: b + 0.5, h: bins[b].reduce((s, v) => s + v, 0) / bins[b].length }));
+
+  if (means.length > 1) {
+    cx.strokeStyle = '#ff8';
+    cx.lineWidth = 2;
+    cx.beginPath();
+    means.forEach(({d, h: fh}, i) => {
+      i === 0 ? cx.moveTo(toX(d), toY(fh)) : cx.lineTo(toX(d), toY(fh));
+    });
+    cx.stroke();
+  }
+
+  // axes labels
+  cx.fillStyle = '#555';
+  cx.font = '10px monospace';
+  cx.fillText('0', PAD.l - 4, h - PAD.b + 10);
+  cx.fillText(maxD.toFixed(0), w - PAD.r - 14, h - PAD.b + 10);
+  cx.fillText(maxH, 2, PAD.t + 10);
+  cx.fillText('d→', w - PAD.r - 12, h - 2);
+
+  // title with center count
+  document.getElementById('bidr-title').textContent =
+    `Bid-rent profile  (${peaks.length} center${peaks.length !== 1 ? 's' : ''})`;
+}
+
+cvs.addEventListener('mousemove', e => {
+  const rect = cvs.getBoundingClientRect();
+  const px = e.clientX - rect.left, py = e.clientY - rect.top;
+  const x = Math.floor(px / CELL) + 1;
+  const y = grid[1] - Math.floor(py / CELL);
+  const k = `${x},${y}`;
+  const h = colHeight[k] ?? '—';
+  const inc = colIncome[k] ? colIncome[k].toFixed(2) : '—';
+  const d = colDensity[k] ?? 0;
+  document.getElementById('heatmap-legend').textContent =
+    `(${x},${y}) height=${h}  max_income=${inc}  agents=${d}`;
+});
+
+// ── charts ────────────────────────────────────────────────────────────────────
+function drawChart(id, data, color, label, yMin, yMax) {
+  const c = document.getElementById(id);
+  const w = c.clientWidth || 400, h = c.clientHeight || 120;
+  c.width = w; c.height = h;
+  const cx = c.getContext('2d');
+  cx.clearRect(0,0,w,h);
+  cx.fillStyle = '#111';
+  cx.fillRect(0,0,w,h);
+  if (data.length < 2) return;
+
+  const lo = yMin !== undefined ? yMin : Math.min(...data);
+  const hi = yMax !== undefined ? yMax : Math.max(...data, lo+1);
+  const range = hi - lo || 1;
+
+  cx.strokeStyle = color;
+  cx.lineWidth = 1.5;
+  cx.beginPath();
+  data.forEach((v, i) => {
+    const px = (i / (data.length-1)) * w;
+    const py = h - ((v - lo) / range) * (h - 4) - 2;
+    i === 0 ? cx.moveTo(px, py) : cx.lineTo(px, py);
+  });
+  cx.stroke();
+
+  // y axis labels
+  cx.fillStyle = '#555';
+  cx.font = '10px monospace';
+  cx.fillText(hi.toFixed(hi < 10 ? 2 : 0), 2, 12);
+  cx.fillText(lo.toFixed(lo < 10 ? 2 : 0), 2, h-2);
+}
+
+// ── buttons ───────────────────────────────────────────────────────────────────
+document.getElementById('btn-start').addEventListener('click', () => send({type:'control',action:'start'}));
+document.getElementById('btn-pause').addEventListener('click', () => send({type:'control',action:'pause'}));
+document.getElementById('btn-step' ).addEventListener('click', () => send({type:'control',action:'step'}));
+document.getElementById('btn-reset').addEventListener('click', () => { clearHist(); send({type:'control',action:'reset'}); });
+
+function clearHist() { hist.moves=[]; hist.corr=[]; hist.inv=[]; }
+
+// ── param sliders ─────────────────────────────────────────────────────────────
+function wireSlider(id, displayId, fmt) {
+  const el = document.getElementById(id);
+  const dv = document.getElementById(displayId);
+  if (!dv) return;
+  el.addEventListener('input', () => { dv.textContent = fmt(el.value); });
+}
+wireSlider('p-rho',      'v-rho',      v => (+v).toFixed(2));
+wireSlider('p-r',        'v-r',        v => (+v).toFixed(2));
+wireSlider('p-alpha',    'v-alpha',    v => (+v).toFixed(2));
+wireSlider('p-R',        'v-R',        v => (+v).toFixed(0));
+wireSlider('p-n',        'v-n',        v => (+v).toFixed(0));
+wireSlider('p-pa-gamma', 'v-pa-gamma', v => (+v).toFixed(2));
+wireSlider('p-p-tri',    'v-p-tri',    v => (+v).toFixed(2));
+
+document.getElementById('btn-apply').addEventListener('click', () => {
+  clearHist();
+  send({
+    type: 'params',
+    centrality:    document.getElementById('p-centrality').value,
+    rho:           +document.getElementById('p-rho').value,
+    r:             +document.getElementById('p-r').value,
+    alpha:         +document.getElementById('p-alpha').value,
+    R:             +document.getElementById('p-R').value,
+    n:             +document.getElementById('p-n').value,
+    seed:          +document.getElementById('p-seed').value,
+    n_hubs:      +document.getElementById('p-n-hubs').value,
+    hub_anchor:   document.getElementById('p-hub-anchor').checked,
+    torus:     document.getElementById('p-torus').checked,
+    pa_gamma: +document.getElementById('p-pa-gamma').value,
+    p_tri:    +document.getElementById('p-p-tri').value,
+  });
+  setTimeout(() => send({type:'control',action:'reset'}), 100);
+});
+
+// ── init ──────────────────────────────────────────────────────────────────────
+resizeHeatmap();
+connect();
+</script>
+</body>
+</html>
